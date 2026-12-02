@@ -1,3 +1,139 @@
+# amx-community/CrispASR — CrispASR for Intel AMX CPUs
+
+This is a fork of [CrispStrobe/CrispASR](https://github.com/CrispStrobe/CrispASR) for **CPU-only inference on Intel
+Xeon with AMX** (Advanced Matrix Extensions: Sapphire Rapids and newer). We run speech recognition on an
+**Intel Xeon Gold 5412U (Sapphire Rapids, AMX-INT8/BF16), no GPU**.
+
+- **Branch `amx`** = upstream `main` + a short series of patches; `main` mirrors upstream. Current base: upstream `main`
+  `5e75b223` (2 December 2026), tag `amx-2026-12-02-5e75b22`.
+- **AMX in ggml** — the one thing this fork adds now: the `ggml` submodule points at
+  [amx-community/ggml](https://github.com/amx-community/ggml), branch `amx-crispasr` = the ggml commit upstream uses plus
+  AMX-BF16 patches. They are **on where the CPU has AMX and off elsewhere** — decided at run time (CPUID, then the
+  kernel's tile-data permission), so the same portable build runs on CPUs without AMX (checked on a Ryzen 9 5950X: same
+  transcripts as upstream).
+- **Upstream now** (this fork carried them first; they are no longer patches here):
+  - GigaAM-v4 ([ai-sage/GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4), Russian + English, MIT) on the `gigaam`
+    backend, and the `gigaam` backend passing `-t` to ggml — CrispStrobe/CrispASR#619;
+  - GigaAM-Multilingual-v2 ([ai-sage/GigaAM-Multilingual-v2](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2),
+    21 languages, MIT), language hint as `-l auto` / `-l kk` / `-l ru-en` (`en-US` = `en`) — CrispStrobe/CrispASR#621 (merged 2 December 2026 as `bf0a3e74`);
+  - the GigaAM RNN-T / CTC decoder on SIMD kernels, threaded, output byte-identical to the scalar loop —
+    CrispStrobe/CrispASR#622 (merged 2 December 2026 as `31e885d1`).
+- **Threads**: CrispASR uses 4 threads unless told otherwise. On a many-core CPU pass `-t` (e.g. `-t 16`); this
+  alone is worth more than the patches below.
+- The upstream README follows below unchanged.
+
+## What the fork adds
+
+| Change | Switch | What it does |
+|---|---|---|
+| AMX flash attention | on with AMX; `GGML_FA_AMX=0` turns it off | Q·Kᵀ and softmax·V of the tiled CPU flash attention on AMX-BF16 tiles |
+| AMX MUL_MAT | on with AMX; `GGML_MM_AMX=0` turns it off | Q8_0 / F16 / BF16 weights in the ordinary CPU buffer multiplied on AMX-BF16 tiles; implicit-GEMM conv2d, fused SwiGLU |
+| CPU kernels | always | faster CONT, norms and im2col; AMX Q8_0 matmul blocking (no effect on results) |
+
+Effect in one line (numbers below): GigaAM-Multilingual-v2 on a 10.7 min podcast at 1 / 4 / 16 threads in 50 / 15 / 9.3 s
+instead of 176 / 51 / 20 s on upstream `main` (F16, same text); Whisper large-v3-turbo Q8_0 on the same podcast 24 s instead
+of 43 s; GigaAM-v4 encoder ×2.
+
+### Numbers
+
+Intel Xeon Gold 5412U, 16 threads unless noted, other load paused, median of 3 fresh processes (wall time, model
+load included). "Upstream" = CrispStrobe/CrispASR `main` + the GigaAM-v4 pull request (now #619), same compiler and
+flags, measured on 30 November 2026 — before the decoder change (#622), so the GigaAM rows below include the old scalar
+decode on both sides.
+
+| model, input | upstream | AMX on (default) | only `GGML_FA_AMX` | only `GGML_MM_AMX` | both off |
+|---|---|---|---|---|---|
+| GigaAM-v4 F16, 45 s whole | 1.16 s | **0.89 s** | 1.08 s | — | 1.11 s |
+| GigaAM-v4 Q8_0, 45 s whole | 1.26 s | **0.89 s** | 1.23 s | — | 1.23 s |
+| GigaAM-v4 F16, 45 s, 4 threads | 1.78 s | **0.97 s** | 1.70 s | — | 1.75 s |
+| GigaAM-v4 Q8_0, 5 min (`-ck 30`), 4 threads | 16.3 s | **7.1 s** | 16.1 s | — | 16.6 s |
+| Whisper large-v3-turbo Q8_0, 14 s phrase | 3.47 s | **2.25 s** | 2.25 s | 3.50 s | 3.52 s |
+| Whisper large-v3-turbo Q8_0, 48 s | 4.97 s | **3.91 s** | 4.35 s | 5.46 s | 5.20 s |
+
+The GigaAM encoder alone (45 s, 16 threads): 595 → 295 ms (F16), 701 → 286 ms (Q8_0). Whisper's Q8_0 weights already
+sit in ggml's AMX buffer upstream, so only the flash attention helps it. Memory is unchanged (GigaAM-v4 F16 ~600 MB,
+Q8_0 ~390 MB peak RSS).
+
+**What changes in the text.** Both AMX paths round activations (and F16 weights) to bf16, so transcripts are no
+longer bit-identical to upstream; with both switches at 0 they are (27 of 27 files; the CPU-kernel commit changes
+nothing). On the same files:
+
+| | AMX on | only FA | only MM |
+|---|---|---|---|
+| GigaAM-v4 F16, 21 files vs PyTorch fp32 (upstream: 21 / 21 identical) | 20 / 21 | — | — |
+| GigaAM-v4 Q8_0, 21 files vs PyTorch (upstream: 18 / 21) | 19 / 21 | — | — |
+| GigaAM-v4 F16, 5 min, words changed vs upstream | 3 of 769 | 2 of 769 | — |
+| GigaAM-v4 Q8_0, 5 min, words changed vs upstream | 9 of 771 | 3 of 771 | — |
+| Whisper turbo Q8_0, 48 s + 14 s, words changed vs upstream | 1 of 111 (a comma) | 1 of 111 | 0 |
+
+WER on FLEURS test (scored as transcribe.cpp's `scripts/wer/score.py`: whisper_normalizer + jiwer against FLEURS'
+normalized transcription; 16 threads):
+
+| model, set | upstream | AMX on | utterances with identical text |
+|---|---|---|---|
+| GigaAM-v4 e2e Q8_0, FLEURS en_us (647) | 4.88 % | 4.91 % | 611 of 647 |
+| GigaAM-v4 e2e Q8_0, FLEURS ru_ru (775) | 4.36 % | 4.34 % | 756 of 775 |
+| Whisper large-v3-turbo Q8_0 (`-l en`), FLEURS en_us (647) | 4.33 % | 4.36 % | 629 of 647 |
+
+For scale: the GigaAM-v4 PyTorch fp32 reference scores 4.92 % / 4.34 % on the same sets with the same scorer.
+
+A conversational English podcast: Giant Robots (thoughtbot) episode 539, 5:45–16:26 (10.7 min, a guest with an
+accent), reference = the show's own transcript from its RSS (`podcast:transcript`), clean verbatim; text normalized
+(numbers as words, fillers dropped) the same way for every side. Time is the whole 10.7 min file, 16 threads, median
+of 3, same machine and conditions as above.
+
+| model | upstream: WER, time | AMX on: WER, time | words changed |
+|---|---|---|---|
+| GigaAM-v4 e2e F16 (`-ck 30`) | 13.27 %, 17.0 s | 13.32 %, 13.0 s | 1 of 1850 |
+| GigaAM-v4 e2e Q8_0 (`-ck 30`) | 13.43 %, 18.4 s | 13.27 %, 13.3 s | 8 of 1850 |
+| Whisper large-v3-turbo Q8_0 (`-l en`) | 9.34 %, 43.0 s | 9.45 %, 24.2 s | 19 of 1875 |
+
+GigaAM here is cut into fixed 30 s windows, which split words at the edges; cutting at pauses does better on this
+file (11.0 % for the same model in another engine). Run Whisper with timestamps on: with `-nt` it ends many 30 s
+windows early on this file and loses about a third of the words (50.6 % WER), with or without AMX. These GigaAM-v4
+times predate the decoder change (#622): it takes the decode of this file from about 7 s to 1.1 s at 16 threads, on
+upstream and here alike.
+
+Upstream is not bit-exact either: ggml's ordinary CPU path for Q8_0 weights quantizes the activations to 8 bits, so
+a Q8_0 model never matches float32 byte for byte, with or without AMX.
+
+**GigaAM-Multilingual-v2** (same Xeon, other load paused, fresh process per run, median of 3; the 10.7 min file at 1 thread:
+one run; whole run including model load; `-l auto`). Files: a 45 s Russian lecture whole, and the podcast above as 22 pieces of
+30 s in one run. "#621 only" = upstream with Multilingual-v2 but before the decoder change; "upstream now" = with the decoder
+change too (#621 + #622, today's `main`); "AMX" = this branch. PyTorch: the model's `modeling_gigaam.py`, fp32.
+
+| file, threads | #621 only F16 | upstream now F16 | AMX F16 | #621 only Q8_0 | upstream now Q8_0 | AMX Q8_0 | PyTorch fp32 |
+|---|---|---|---|---|---|---|---|
+| 45 s, 1 | 13.3 s | 14.4 s | **3.9 s** | 18.5 s | 18.7 s | **3.6 s** | 14.2 s |
+| 45 s, 4 | 4.7 s | 3.9 s | **1.3 s** | 5.7 s | 5.0 s | **1.1 s** | 7.4 s |
+| 45 s, 16 | 2.7 s | 1.6 s | **0.85 s** | 3.0 s | 2.0 s | **0.81 s** | 5.6 s |
+| 10.7 min, 1 | 181 s | 176 s | **50 s** | 246 s | 248 s | **49 s** | 140 s |
+| 10.7 min, 4 | 63.6 s | 50.6 s | **15.0 s** | 78.8 s | 69.0 s | **14.3 s** | 45.5 s |
+| 10.7 min, 16 | 36.1 s | 20.3 s | **9.3 s** | 40.4 s | 25.7 s | **9.1 s** | 23.8 s |
+
+These are the builds of the two pull request branches before they were merged (merged unchanged). The "#621 only" and PyTorch
+columns are from an earlier block than the other columns; a control run of the "#621 only" build in the later block came out
+3–8 % slower, so the gains shown are, if anything, understated. AMX takes the encoder on the 10.7 min file at 16 threads from
+18.4 to 7.2 s (F16) and from 23.1 to 7.1 s (Q8_0). F16 transcripts are byte-identical with and without AMX (and to PyTorch
+fp32 on all 22 pieces); Q8_0 differs in a few words (FLEURS ru / en, 300 utterances: 3.96 % / 4.53 % WER with AMX against
+3.96 % / 4.50 % without). Peak RSS: 1.6 GB (F16), 0.95 GB (Q8_0), PyTorch 4.7 GB.
+
+**Rebase check (2 December 2026, onto upstream `5e75b223`).** The previous `amx` (`a6c1d5a7`, base `28a0a50c` + copies of
+#621 and #622) and this branch give byte-identical output — text and full JSON with every token's probability — on 169 runs
+(39 781 token probabilities): Whisper large-v3-turbo Q8_0 on 10 files from 3 s to 5 min, GigaAM-v4 F16 / Q8_0 on 11 files,
+GigaAM-v3 Q8_0 on 2, GigaAM-Multilingual-v2 F16 / Q8_0 on 13 files with `-l auto` plus 4 files × 6 hints (`ru`, `en`, `ru-en`,
+`en-US`, `kk`, `de`); AMX on and off (8 threads). Portable builds on a Ryzen 9 5950X (AVX2, no AMX: the `haswell` variant
+loads): this branch and upstream `main` give identical text on 15 of 15 runs and identical JSON on 12 of 12.
+
+`GGML_FA_AMX=0` / `GGML_MM_AMX=0` turn the two paths off (`GGML_MM_AMX=2` = only Q8_0 weights, `3` = only F16/BF16).
+Builds without AMX in the compiler flags (or on non-x86, non-Linux) do not contain the AMX code at all; a portable
+build (`GGML_BACKEND_DL=ON GGML_CPU_ALL_VARIANTS=ON`) carries it in the `sapphirerapids` variant, which is loaded
+only on CPUs that report AMX-INT8 and AMX-BF16.
+
+This fork was built with Claude Code (Opus 5.5); we trust measurements, not line-by-line review.
+
+---
+
 # CrispASR
 
 [Impressum](https://crispstrobe.github.io/impressum.html)
